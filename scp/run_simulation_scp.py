@@ -1,5 +1,6 @@
 import argparse
 import shutil
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -98,8 +99,6 @@ def run(
         ablate = sim_config.AblationConfig()
 
     max_epoch = 100
-    # max_epoch = 5000
-    # max_epoch = 1000
     model_id = "SCP" if not ablate.is_ablate else "SCP-{}".format(ablate.ablation_id)
 
     model_path = "model/{}_{}_model/".format(model_id, d_config.sim_id)
@@ -176,6 +175,35 @@ def run(
 
     new_x_list = dg.generate_test_real()
 
+    # === 用真实数据推断的列数覆盖本地变量 ===
+    n_confounder = getattr(dg, "n_confounder", n_confounder or 1)
+    n_cause = getattr(dg, "n_cause", n_cause or max(1, x_test.shape[1] - n_confounder))
+    if y_test is not None:
+        n_outcome = getattr(dg, "n_outcome", n_outcome or y_test.shape[1])
+    else:
+        n_outcome = n_outcome or 1
+
+    # === 关键补丁：把推断出来的维度回填到一个可写的 config（d_cfg），后续模型都用它 ===
+    if hasattr(d_config, "_asdict"):   # NamedTuple
+        d_cfg = SimpleNamespace(**d_config._asdict())
+    else:
+        d_cfg = SimpleNamespace(**getattr(d_config, "__dict__", {}))
+
+    d_cfg.n_confounder = int(n_confounder)
+    d_cfg.n_cause = int(n_cause)
+    d_cfg.n_outcome = int(n_outcome)
+    d_cfg.p_confounder_cause = float(p_confounder_cause)
+    d_cfg.p_cause_cause = float(p_cause_cause)
+    d_cfg.linear = bool(linear)
+    d_cfg.confounding_level = getattr(d_config, "confounding_level", 1.0)
+    d_cfg.real_data = True
+    d_cfg.n_flip = int(n_flip)
+    d_cfg.sim_id = getattr(d_config, "sim_id", "real_adhoc")
+    d_cfg.sample_size_train = getattr(d_config, "sample_size_train", 0)
+    d_cfg.p_outcome_single = p_outcome_single
+    d_cfg.p_outcome_double = p_outcome_double
+    d_cfg.outcome_interaction = outcome_interaction
+
     print(np.mean(dg.cause, axis=0))
 
     # iterate over each cause
@@ -185,19 +213,23 @@ def run(
     x_valid_scp_list = [valid_dataset.tensors[0].detach().clone()]
     y_valid_scp_list = [valid_dataset.tensors[1].detach().clone()]
 
-    param_list = get_scp_config(hyper_param_itr, n_confounder, p_confounder_cause)
-    if dense_connection:
-        param_list = get_scp_config_three(hyper_param_itr, n_confounder, p_confounder_cause)
+    # clamp 概率，避免 randint(low>=high) 边界报错
+    pc = float(p_confounder_cause)
+    pc = min(max(pc, 1e-6), 0.999)
+    param_list = (get_scp_config_three if dense_connection else get_scp_config)(
+        hyper_param_itr, d_cfg.n_confounder, pc
+    )
     rmse = nn.MSELoss()
 
-    for single_cause_index in range(n_confounder, min(n_confounder + n_cause, n_confounder + ablate.perturb_subset)):
+    for single_cause_index in range(d_cfg.n_confounder, min(d_cfg.n_confounder + d_cfg.n_cause,
+                                                            d_cfg.n_confounder + ablate.perturb_subset)):
 
         err_list = list()
         # hyper-parameter search
         for param in param_list:
             # train single cause po model
             model_id_to_save = model_id + "_cause_{}_po_itr_{}".format(single_cause_index, param.itr)
-            model = create_DR_CRN(single_cause_index, d_config, param, linear_model)
+            model = create_DR_CRN(single_cause_index, d_cfg, param, linear_model)  # ← 用 d_cfg
             optimizer = torch.optim.Adam(model.parameters(), lr=param.learning_rate)
             if not ablate.oracle_po:
                 trainer = ModelTrainer(param.batch_size, max_epoch, model.loss, model_id_to_save, model_path)
@@ -215,14 +247,8 @@ def run(
 
                 y_hat, log_propensity, mmd, treated_label = model(x_valid)
                 propensity = torch.exp(log_propensity)[:, 1:2]
-                # print(treated_label)
-                # print(treated_label.shape)
 
-                weight = (treated_label * 1.0 - propensity) / (1.0 - propensity + 1e-9) / (propensity + 1e-9)
-                # print(weight)
-                # print(torch.sum(torch.isnan(weight)))
                 # error = torch.mean((weight * (y_hat - y_valid)) ** 2)
-                #
                 error = torch.sqrt(rmse(y_hat, y_valid))
                 print("Validation error:", round(error.item(), 3))
                 err_list.append(error.item())
@@ -233,7 +259,7 @@ def run(
         print("Best param:", best_param)
         model_id_to_load = model_id + "_cause_{}_po_itr_{}".format(single_cause_index, best_param.itr)
         model_id_best = model_id + "_cause_{}_po.pt".format(single_cause_index)
-        model = create_DR_CRN(single_cause_index, d_config, best_param, linear_model)
+        model = create_DR_CRN(single_cause_index, d_cfg, best_param, linear_model)  # ← 用 d_cfg
 
         # load best iteration
         _, model_file = load_model(model, model_path, model_id_to_load)
@@ -242,7 +268,7 @@ def run(
         # train potential cause model
         if p_cause_cause > 0 and not ablate.exact_single_cause:
             print("Training potential cause model")
-            k_cause = single_cause_index - n_confounder
+            k_cause = single_cause_index - d_cfg.n_confounder
             res = dg.generate_dataset_potential_cause(k_cause, predict_all_causes=ablate.predict_all_causes)
             if res is not None:
                 train_dataset_pcc, valid_dataset_pcc, x_test_pcc, y_test_pcc = res
@@ -261,8 +287,8 @@ def run(
                     n_confounder_pcc,
                     n_cause_pcc,
                     n_outcome_pcc,
-                    n_confounder_rep=int(n_confounder * p_confounder_cause),
-                    n_outcome_rep=int(n_confounder * (1 - p_confounder_cause)) + 1,
+                    n_confounder_rep=int(d_cfg.n_confounder * pc),
+                    n_outcome_rep=max(1, int(d_cfg.n_confounder * (1 - pc)) + 1),
                     mmd_sigma=1.0,
                     lam_factual=1.0,
                     lam_propensity=1.0,
@@ -287,8 +313,6 @@ def run(
                     potential_cause = torch.bernoulli(y_hat_prob)
 
                     # 2. get new x for single cause po
-                    # n_confounder + n_cause
-                    # todo: oracle potential cause
                     if ablate.oracle_potential_cause:
                         x_single_cause_po = dg.get_x_potential_cause_oracle(k_cause)
                     else:
@@ -297,7 +321,6 @@ def run(
                         )
 
                     # 3. get new y for single cause po
-                    # todo: oracle model
                     y_single_cause_po = get_scp_data_potential_cause(x_single_cause_po, model, dg, ablate.oracle_po)
 
                     # 4. split data
@@ -342,7 +365,7 @@ def run(
     # train model on aggregated dataset
     batch_size = 100
     model = DirectOutcomeRegression(
-        n_confounder, n_cause, n_outcome, n_hidden=n_confounder + n_cause + 1, linear=linear_model
+        d_cfg.n_confounder, d_cfg.n_cause, d_cfg.n_outcome, n_hidden=d_cfg.n_confounder + d_cfg.n_cause + 1, linear=linear_model
     )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.005)
 
@@ -354,7 +377,7 @@ def run(
     # test on hold-out test data
 
     if eval_delta:
-        for j in range(n_cause):
+        for j in range(d_cfg.n_cause):
             n_flip = j + 1
             new_x_test, cate_test = dg.generate_counterfactual_test(n_flip)
             with torch.no_grad():
@@ -368,12 +391,23 @@ def run(
 
     with torch.no_grad():
         y_list = []
+        device = next(model.parameters()).device
         for i in range(len(new_x_list)):
             new_x = new_x_list[i]
-            y_hat = model(new_x).cpu().numpy()
+            # --- 修复点：确保是 torch.Tensor 并放到正确设备 ---
+            if isinstance(new_x, np.ndarray):
+                new_x = torch.from_numpy(new_x).float()
+            elif isinstance(new_x, torch.Tensor):
+                new_x = new_x.float()
+            else:
+                raise TypeError(f"Unexpected type for new_x: {type(new_x)}")
+            new_x = new_x.to(device)
+
+            y_hat = model(new_x).detach().cpu().numpy()
             y_list.append(y_hat)
 
-    if not d_config.real_data:
+
+    if not d_cfg.real_data:
         with torch.no_grad():
 
             y_hat0 = model(x_test)
@@ -396,17 +430,6 @@ def run(
 
 
 if __name__ == "__main__":
-    # config1 = sim_config.sim_dict['real_3000']
-    # run(config1)
-
-    # config1 = sim_config.dependent_cause
-    # abl_config = None
-
-    # abl_config = sim_config.AblationConfig(perturb_subset=4, ablation_id='perturb_subset-4')
-    # abl_config = sim_config.AblationConfig(exact_single_cause=True, ablation_id='exact_single_cause')
-    # abl_config = sim_config.AblationConfig(predict_all_causes=True, ablation_id='predict_all_causes')
-    # run(config1, abl_config)
-
     # run ablation
     parser = argparse.ArgumentParser("Ablation")
     parser.add_argument("--ablation", type=str, default="None")
